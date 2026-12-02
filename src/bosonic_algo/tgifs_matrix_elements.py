@@ -321,7 +321,10 @@ def hadamard_matrix_element(cfg, fit, bra_center, ket_center, time, *,
             sigma_r=sigma_r, sigma_R=sigma_R, nsteps=nsteps,
             quadrature=quadrature,
         )
-        probs = Statevector.from_instruction(circuit).probabilities([test_qubit])
+        # Statevector probability qargs are integer bit positions, not Qubit objects.
+        probs = Statevector.from_instruction(circuit).probabilities(
+            [circuit.find_bit(test_qubit).index]
+        )
         if shots is None:
             estimate = float(probs[0] - probs[1])
         else:
