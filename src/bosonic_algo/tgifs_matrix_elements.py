@@ -497,3 +497,45 @@ def sinc_tgifs_kernel(cfg, fit, projection, times, *, nsteps=None,
                         nsteps=nsteps, shots=shots, seed=local_seed,
                     )
     return output
+
+
+def hermite_direct_statevector_matrix_element(cfg, fit, hermite_selection,
+                                              bra_index, ket_index, time,
+                                              *, nsteps=None):
+    """Hermite-DVR complex matrix element, obtained from the TGIFS statevector.
+
+    `hermite_selection` is HermiteDVRBasis.from_config(cfg).select(indices).
+    It contains EXACT normalized Fock representations of the selected
+    Hermite DVR basis vectors, unlike projected sinc-DVR columns.
+    """
+    return sinc_direct_statevector_matrix_element(
+        cfg, fit, hermite_selection, bra_index, ket_index, time,
+        nsteps=nsteps,
+    )
+
+
+def hermite_hadamard_matrix_element(cfg, fit, hermite_selection,
+                                   bra_index, ket_index, time, *,
+                                   nsteps=None, shots=None, seed=None):
+    """Complex Hermite-DVR matrix element from a two-ancilla Hadamard test.
+
+    `shots=None` evaluates ideal statevector probabilities; finite shots
+    are sampled in software and are NOT hardware measurements.
+    """
+    return sinc_hadamard_matrix_element(
+        cfg, fit, hermite_selection, bra_index, ket_index, time,
+        nsteps=nsteps, shots=shots, seed=seed,
+    )
+
+
+def hermite_tgifs_kernel(cfg, fit, hermite_selection, times, *,
+                        nsteps=None, method="direct", shots=None, seed=None):
+    """Return (time,bra_DVR,ket_DVR) TGIFS amplitudes for selected Hermite nodes.
+
+    Both axes correspond to `hermite_selection.grid_indices` in (r,R) order.
+    The Fourier constant potential phase is included.
+    """
+    return sinc_tgifs_kernel(
+        cfg, fit, hermite_selection, times, nsteps=nsteps,
+        method=method, shots=shots, seed=seed,
+    )
