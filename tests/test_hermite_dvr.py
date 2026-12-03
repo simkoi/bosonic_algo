@@ -168,3 +168,23 @@ def test_hermite_hadamard_vs_direct_for_small_circuit(hermite_cfg):
             hermite_cfg, fit, selection, 0, 1, t, shots=None, **kw,
         )
         assert np.allclose(exact, measured, atol=2e-8)
+
+
+
+def test_coordinate_vs_orthonormal_dvr_kernel(hermite_cfg):
+    from bosonic_algo.hermite_dvr import (
+        coordinate_kernel_from_dvr, dvr_kernel_from_coordinate,
+    )
+    out = compare_hermite_dvr(
+        hermite_cfg, [0., .02], grid_indices=[0, 2, 9], include_fock=False,
+    )
+    k = out["kernel_hermite_quadrature"]
+    w = out["quadrature_weights"]
+    coord = coordinate_kernel_from_dvr(k, w)
+    assert np.allclose(coord, out["kernel_hermite_coordinate"])
+    assert np.allclose(dvr_kernel_from_coordinate(coord, w), k)
+    assert np.allclose(coord[0], np.diag(1/w), atol=1e-10)
+    with pytest.raises(ValueError):
+        coordinate_kernel_from_dvr(k, [1, 2])
+    with pytest.raises(ValueError):
+        coordinate_kernel_from_dvr(k, [-1, 1, 1])

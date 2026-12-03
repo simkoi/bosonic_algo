@@ -305,6 +305,38 @@ class HermiteDVRHamiltonian:
         return np.stack(records)
 
 
+def coordinate_kernel_from_dvr(kernel, weights):
+    """Convert orthonormal-DVR matrix elements to continuous coordinate kernel.
+
+    For quadrature weights w_i:
+        K_DVR[i,j] = sqrt(w_i*w_j) K(x_i,x_j)
+    so a full-grid coordinate-kernel composition uses
+        K_2(x_i,x_j) = sum_k w_k K_1(x_i,x_k) K_1(x_k,x_j).
+    A *selected submatrix* is not complete; do not compose it as a full
+    path-integral kernel unless omitted grid points are provably negligible.
+    """
+    w = np.asarray(weights, dtype=float)
+    k = np.asarray(kernel, dtype=complex)
+    if (w.ndim != 1 or len(w)==0 or not np.isfinite(w).all()
+        or np.any(w <= 0)):
+        raise ValueError("quadrature weights must be finite and positive")
+    if k.shape[-2:] != (len(w), len(w)):
+        raise ValueError("kernel shape and quadrature weights are incompatible")
+    return k / np.sqrt(w[None,:]*w[:,None])
+
+
+def dvr_kernel_from_coordinate(kernel, weights):
+    """Convert a physical coordinate kernel to orthonormal-DVR matrix elements."""
+    w = np.asarray(weights, dtype=float)
+    k = np.asarray(kernel, dtype=complex)
+    if (w.ndim != 1 or len(w)==0 or not np.isfinite(w).all()
+        or np.any(w <= 0)):
+        raise ValueError("quadrature weights must be finite and positive")
+    if k.shape[-2:] != (len(w), len(w)):
+        raise ValueError("kernel shape and quadrature weights are incompatible")
+    return k * np.sqrt(w[None,:]*w[:,None])
+
+
 def compare_hermite_dvr(cfg, times, *, grid_indices=None, fit=None,
                         include_fock=True):
     """Calculate TWO DVR-indexed short-time kernels for selected Hermite nodes.
@@ -333,9 +365,15 @@ def compare_hermite_dvr(cfg, times, *, grid_indices=None, fit=None,
         ),
         "selection":selected,
     }
+    result["kernel_hermite_coordinate"] = coordinate_kernel_from_dvr(
+        result["kernel_hermite_quadrature"], selected.quadrature_weights,
+    )
     if include_fock:
         h_fock = FiniteFockHamiltonian(cfg,fit=fit)
         result["kernel_fock_transformed"] = h_fock.propagate_columns(
             times,selected.C,targets=selected.C,
+        )
+        result["kernel_fock_coordinate"] = coordinate_kernel_from_dvr(
+            result["kernel_fock_transformed"], selected.quadrature_weights,
         )
     return result
