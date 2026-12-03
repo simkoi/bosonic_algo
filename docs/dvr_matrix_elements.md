@@ -79,3 +79,88 @@ Hadamard quadratures against direct statevector overlap, and nonzero-time
 phase before attempting larger cutoffs. Tight finite-Fock localization
 may be impossible with `Nr=16`; diagnostic mean, width, and high-Fock
 edge occupation must be checked before claiming a DVR approximation.
+
+
+## Primary workflow: *actual sinc-DVR functions* in the Fock basis
+
+The Gaussian workflow above is optional and is **not the requested DVR
+representation**. Use `bosonic_algo.sinc_fock` for a true sinc-DVR basis:
+
+```python
+from bosonic_algo.sinc_fock import SincFockProjection, compare_sinc_dvr_fock
+
+# dvr = SincDVRHamiltonian(r_grid, R_grid, model)
+# cfg = dynamics_config(...) with deliberately converged Fock cutoffs.
+indices = [3, 4, 5]  # flattened i_r * len(R_grid) + i_R
+projection = SincFockProjection.from_dvr(dvr, cfg, grid_indices=indices)
+print(projection.diagnostics())
+result = compare_sinc_dvr_fock(dvr, cfg, times, grid_indices=indices, fit=fit)
+
+# Colleague-ready matrices, same DVR indices for each axis:
+K_dvr = result["kernel_dvr"]
+K_sinc_in_fock = result["kernel_fock_projected"]
+S = result["overlap_fock"]
+```
+
+The physical cardinal function is
+`chi_i(x)=sinc((x-x_i)/dx)/sqrt(dx)`. Its actual Fock coefficients are
+`C[n,i]=integral dx HO_n(x)*chi_i(x)`, evaluated by stable Fourier-space
+Gauss-Legendre quadrature. Product coefficients have `(r,R)` order.
+Check convergence by doubling `quadrature_order` (default 384).
+
+For selected grid points `I,J`:
+
+- `K_dvr(t)=[exp(-iH_DVR t/hbar)]_{IJ}`; its zero-time matrix is the identity.
+- `K_sinc_in_fock(t)=[C†exp(-iH_Fock t/hbar)C]_{IJ}`; its zero-time matrix is
+  the *Fock capture overlap* `S=C†C`, which is generally not the identity.
+- Both representations use the same **physical DVR grid-point labels**.
+  A large difference at `t=0` indicates poor sinc-DVR representation in the
+  chosen Fock cutoff, not a propagation error.
+- The optional `kernel_fock_dual=S^-1 K_sinc_in_fock` represents coefficients
+  in the nonorthogonal projected basis and is **not** equal to the true
+  sinc-DVR propagator merely because its `t=0` matrix is identity.
+- The optional `kernel_fock_orthonormalized` is a Löwdin orthogonalization
+  of *projected* sinc states. Rank-deficient or ill-conditioned projected
+  bases are rejected; never interpret normalization as recovery of missing
+  high-Fock content.
+
+**Necessary feasibility check:** the number of selected sinc-DVR functions
+cannot exceed the available finite-Fock dimension if a full-rank projected
+basis is required. Even below that limit, a high-dimensional projection may
+lose substantial norm because the sinc functions have long tails and high
+momentum content. Check `captured_norms`, overlap errors, and cutoff
+convergence. The quantum algorithm cannot recover lost norm by postselection.
+
+The direct TGIFS and Hadamard-test variants for real projected sinc states:
+
+```python
+from bosonic_algo.tgifs_matrix_elements import (
+    sinc_direct_statevector_matrix_element,
+    sinc_hadamard_matrix_element,
+)
+K_direct = sinc_direct_statevector_matrix_element(
+    cfg, fit, projection, 0, 1, 0.05, nsteps=1
+)
+K_hadamard = sinc_hadamard_matrix_element(
+    cfg, fit, projection, 0, 1, 0.05, nsteps=1, shots=None
+)
+```
+
+Both restore the original Fock-projection norms and the Fourier `C0`
+phase. The first and second indices address **columns of the selected
+DVR-index list**, not arbitrary Fock states. The additional Hadamard qubit
+is distinct from the TGIFS ancilla. These APIs are untested against a live
+Bosonic-Qiskit environment and require compatible controlled-unitary support.
+
+### Collaborator export
+
+In `notebooks/04_dvr_matrix_elements.ipynb`, set
+`SAVE_SINC_RESULTS=True` to write `results/sinc_dvr_fock_comparison.npz`.
+The file contains numerical arrays only (`times`, `grid_indices`,
+`grid_pairs`, `centers`, `kernel_dvr`, `kernel_fock_projected`,
+`overlap_fock`, `captured_norms`). No Qiskit or Fock package is needed to
+read or plot it with NumPy. The quantum comparison must be added to the
+export after it is actually executed and numerically validated.
+
+Run `pytest -q tests/test_sinc_fock.py` for the additional projection
+and basis-comparison tests.
