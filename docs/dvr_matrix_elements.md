@@ -1,9 +1,131 @@
-# Sinc-DVR and squeezed-Gaussian TGIFS matrix elements
+# Hermite DVR, sinc DVR, and Gaussian-state matrix-element workflows
 
-This experimental feature lives only on the
-`feature/dvr-squeezed-tgifs-matrix-elements-2026-12-02` branch.
-It **does not alter** `run_tgifs`, `run_or_load_tgifs`, the existing notebooks
-or the saved result format.
+## Recommended: exact finite-Fock Hermite DVR for path-integral kernels
+
+**New:** `src/bosonic_algo/hermite_dvr.py` constructs the Hermite
+(harmonic-oscillator) DVR by diagonalizing each **truncated Fock-space
+position operator**. Its orthonormal DVR ket coefficients are the columns
+of the position eigenvector matrix `U`, with the arbitrary column
+sign fixed by positive vacuum overlap. The discrete nodes are the
+Gauss-Hermite nodes scaled by the oscillator length and shifted by the
+model's position origin. They are **nonuniform**.
+
+This removes the difficult sinc-to-Fock projection step: for a finite
+Fock cutoff, `U†U=I` to numerical precision. It does **not** eliminate
+finite-Fock truncation error, quadrature error in the potential, or the
+cost of generic quantum state preparation.
+
+### Python API
+
+```python
+from bosonic_algo.hermite_dvr import (
+    HermiteDVRBasis,
+    HermiteDVRHamiltonian,
+    compare_hermite_dvr,
+    coordinate_kernel_from_dvr,
+)
+
+# cfg = dynamics_config(...); fit = load_fit(...)
+basis = HermiteDVRBasis.from_config(cfg)
+print(basis.r.coordinates, basis.R.coordinates)
+
+# All indices use (r,R) tensor ordering; R is the fastest axis.
+indices = [1*basis.R.size+3, 2*basis.R.size+3]
+selection = basis.select(indices)
+assert selection.C.shape == (basis.dimension, len(indices))
+
+result = compare_hermite_dvr(
+    cfg, times, grid_indices=indices, fit=fit,
+)
+K_quad = result["kernel_hermite_quadrature"]
+K_fock = result["kernel_fock_transformed"]
+K_coord = result["kernel_fock_coordinate"]
+weights = result["quadrature_weights"]
+```
+
+`K_fock` is the classical **Fock-Hamiltonian propagator transformed
+to Hermite DVR**. It is the most direct classical reference for the
+existing TGIFS algorithm. `K_quad` is a distinct, typical
+**quadrature-DVR approximation**, where kinetic energy is transformed
+exactly but the potential is sampled at Hermite nodes and made diagonal.
+For an anharmonic non-polynomial Shin--Metiu potential, these generally
+have different eigenvalues and propagation results. Compare them rather
+than assuming that Hermite DVR diagonal-potential propagation is an exact
+basis transformation of the Fock-projected Hamiltonian.
+
+At zero time, `K_fock(0)=K_quad(0)=I` (for distinct selected states).
+For full-basis composition of normalized DVR matrices,
+
+```
+K_DVR(2*dt) = K_DVR(dt) @ K_DVR(dt)
+```
+
+The supplied **coordinate-space kernel** is related by
+
+```
+K(x_i,x_j;t) = K_DVR[i,j;t] / sqrt(w_i*w_j)
+```
+
+where `w_i` are the returned effective physical quadrature weights.
+The coordinate-space composition uses `sum_k w_k K(x_i,x_k)K(x_k,x_j)`.
+Only a complete DVR grid resolves the identity; do not compose
+arbitrary selected subblocks as if complete. Path-integral code written
+specifically for *uniform sinc* nodes must change its DVR quadrature and
+kinetic representation to use nonuniform Hermite nodes.
+
+### Quantum Hermite matrix elements
+
+The existing two-ancilla TGIFS implementation can reuse Hermite-DVR
+state-preparation columns **without** squeezed Gaussian states and without
+sinc projection norm factors:
+
+```python
+from bosonic_algo.tgifs_matrix_elements import (
+    hermite_direct_statevector_matrix_element,
+    hermite_hadamard_matrix_element,
+    hermite_tgifs_kernel,
+)
+
+# selection = basis.select(indices)
+Kij = hermite_direct_statevector_matrix_element(
+    cfg, fit, selection, 0, 1, 0.05, nsteps=1
+)
+Kij_H = hermite_hadamard_matrix_element(
+    cfg, fit, selection, 0, 1, 0.05, nsteps=1, shots=None
+)
+K_selected = hermite_tgifs_kernel(
+    cfg, fit, selection, [0.0,0.05], nsteps=1, method="direct"
+)
+```
+
+The Hermite selection's `C` is a **unitary Fock-to-DVR transformation
+restricted to selected columns**. The TGIFS routine prepares each such
+ket with a general unitary `StatePreparation`. This preparation may be
+expensive. The TGIFS ancilla and Hadamard control qubit remain distinct,
+and the Fourier constant `C0` phase is restored. Return values are
+**ancilla-|0> transition amplitudes**, without postselection
+renormalization. The control/decomposition route needs validation with a
+compatible installed Bosonic-Qiskit and Qiskit; `shots=None` uses
+statevector simulation, not quantum hardware.
+
+### Collaborator-ready output
+
+`notebooks/04_dvr_matrix_elements.ipynb` now starts with the Hermite
+example. Set `SAVE_HERMITE_RESULTS=True` to export
+`results/hermite_dvr_matrix_elements.npz`. It includes the grid
+coordinates, selected row/column indices, quadrature weights, and
+both orthonormal-DVR and coordinate-kernel representations, without
+requiring your colleagues to use Fock or Qiskit APIs.
+
+Run `pytest -q tests/test_hermite_dvr.py` to exercise Hermite quadrature,
+cardinality, orthogonality, Hamiltonian propagation, and weighted-kernel
+conventions. Quantum-specific tests are skipped when their dependencies
+are missing and have not been validated in a live quantum installation.
+
+---
+
+## Other experiments: sinc DVR and squeezed Gaussians
+
 
 ## What is calculated?
 
