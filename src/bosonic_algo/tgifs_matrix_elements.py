@@ -356,3 +356,109 @@ def direct_statevector_matrix_element(cfg, fit, bra_center, ket_center, time,
     ket_state = Statevector.from_instruction(propagated).data
     phase = np.exp(-1j*float(fit.C0)*float(time)/cfg["model"]["hbar"])
     return phase * np.vdot(bra_state, ket_state)
+
+
+
+def _sinc_index_pair(projection, bra_index, ket_index):
+    """Fetch original (unnormalized) projected-sinc Fock columns."""
+    for index in (bra_index, ket_index):
+        if not isinstance(index, (int, np.integer)) or not 0 <= index < projection.C.shape[1]:
+            raise IndexError("DVR column indices must be integers in 0..n_selected-1")
+    bra = np.asarray(projection.C[:, int(bra_index)], dtype=complex)
+    ket = np.asarray(projection.C[:, int(ket_index)], dtype=complex)
+    norm_bra, norm_ket = np.linalg.norm(bra), np.linalg.norm(ket)
+    if min(norm_bra, norm_ket) <= 1e-10:
+        raise ValueError("Projected sinc-DVR function has negligible Fock norm")
+    return bra/norm_bra, ket/norm_ket, norm_bra*norm_ket
+
+
+def _fock_state_prep(cfg, regs, ket):
+    """Unitary state preparation on matter registers only (TGIFS ancilla |0>)."""
+    from qiskit.circuit.library import StatePreparation
+    ket = np.asarray(ket, dtype=complex)
+    dimension = int(cfg["basis"]["NR"]) * int(cfg["basis"]["Nr"])
+    if ket.shape != (dimension,) or not np.isclose(np.vdot(ket, ket), 1, atol=1e-8):
+        raise ValueError("Expected a normalized two-mode Fock ket")
+    circuit = _cv(regs)
+    # In little-endian Qiskit ordering, R is the least-significant mode.
+    # Hence the (r,R) flattened Fock coefficient vector matches the state
+    # preparation qubit order [R-qubits, r-qubits].
+    matter_qubits = [*regs.qR[0], *regs.qr[0]]
+    circuit.append(StatePreparation(ket), matter_qubits)
+    return circuit
+
+
+def sinc_overlap_circuit(cfg, fit, projection, bra_index, ket_index,
+                         time, *, nsteps=None):
+    """Return W for normalized projected-sinc states, plus norm product."""
+    bra, ket, scale = _sinc_index_pair(projection, bra_index, ket_index)
+    regs = _registers(cfg)
+    prep_j = _fock_state_prep(cfg, regs, ket)
+    prep_i = _fock_state_prep(cfg, regs, bra)
+    evolution, _, count = evolution_circuit(cfg, fit, time, nsteps=nsteps, regs=regs)
+    w = _cv(regs)
+    w.compose(prep_j, inplace=True)
+    w.compose(evolution, inplace=True)
+    w.compose(prep_i.inverse(), inplace=True)
+    return w, scale, count
+
+
+def sinc_direct_statevector_matrix_element(cfg, fit, projection,
+                                           bra_index, ket_index, time,
+                                           *, nsteps=None):
+    """Fock-projected true sinc-DVR matrix element, with norm and C0 restored."""
+    _, _, _, Statevector = _quantum()
+    bra, ket, scale = _sinc_index_pair(projection, bra_index, ket_index)
+    regs = _registers(cfg)
+    bra_prep = _fock_state_prep(cfg, regs, bra)
+    ket_prep = _fock_state_prep(cfg, regs, ket)
+    evolution, _, _ = evolution_circuit(cfg, fit, time, nsteps=nsteps, regs=regs)
+    propagated = _cv(regs)
+    propagated.compose(ket_prep, inplace=True)
+    propagated.compose(evolution, inplace=True)
+    bra_vector = Statevector.from_instruction(bra_prep).data
+    evolved_vector = Statevector.from_instruction(propagated).data
+    phase = np.exp(-1j*fit.C0*float(time)/cfg["model"]["hbar"])
+    return scale * phase * np.vdot(bra_vector, evolved_vector)
+
+
+def sinc_hadamard_matrix_element(cfg, fit, projection, bra_index, ket_index,
+                                 time, *, nsteps=None, shots=None, seed=None):
+    """Hadamard estimate of original, unnormalized projected sinc-DVR element.
+
+    A unitary StatePreparation prepares each normalized finite-Fock
+    projected sinc-DVR function. The raw projected-sinc amplitude is
+    recovered by multiplying by the *two original column norms*.
+    The TGIFS ancilla remains in the |0> input and output branches.
+    """
+    qiskit, _, _, Statevector = _quantum()
+    w, scale, _ = sinc_overlap_circuit(
+        cfg, fit, projection, bra_index, ket_index, time, nsteps=nsteps
+    )
+    test = qiskit.QuantumRegister(1, name="hadamard_test")
+    estimates = []
+    rng = np.random.default_rng(seed)
+    try:
+        gate = w.to_gate(label="sinc P_i† U P_j").control(1)
+    except Exception as exc:
+        raise RuntimeError(
+            "Installed Qiskit/Bosonic-Qiskit cannot control this TGIFS circuit; "
+            "verify operation decompositions and try a smaller cutoff."
+        ) from exc
+    for quadrature in ("real", "imag"):
+        circuit = qiskit.QuantumCircuit(*w.qregs, test)
+        circuit.h(test[0])
+        circuit.append(gate, [test[0], *w.qubits])
+        if quadrature == "imag":
+            circuit.sdg(test[0])
+        circuit.h(test[0])
+        test_index = circuit.find_bit(test[0]).index
+        probs = Statevector.from_instruction(circuit).probabilities([test_index])
+        if shots is None:
+            estimates.append(float(probs[0]-probs[1]))
+        else:
+            if int(shots) != shots or shots <= 0:
+                raise ValueError("shots must be a positive integer")
+            estimates.append(2*rng.binomial(int(shots), float(probs[0]))/shots-1)
+    phase = np.exp(-1j*fit.C0*float(time)/cfg["model"]["hbar"])
+    return scale * phase * complex(*estimates)
