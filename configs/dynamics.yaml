@@ -9,10 +9,10 @@ time:
   stop: 1400.0
   points: 141
 cavity:
-  enabled: false
-  include_dse: false
+  enabled: true
+  include_dse: true
   omega_alpha: 0.1
-  lambda_alpha: 0.005
+  lambda_alpha: 0.02
   cutoff_ph: 2
 tgifs:
   substeps: 10
