@@ -462,3 +462,38 @@ def sinc_hadamard_matrix_element(cfg, fit, projection, bra_index, ket_index,
             estimates.append(2*rng.binomial(int(shots), float(probs[0]))/shots-1)
     phase = np.exp(-1j*fit.C0*float(time)/cfg["model"]["hbar"])
     return scale * phase * complex(*estimates)
+
+
+
+def sinc_tgifs_kernel(cfg, fit, projection, times, *, nsteps=None,
+                      method="direct", shots=None, seed=None):
+    """Return DVR-indexed K[t, I, J] for selected projected sinc-DVR states.
+
+    I,J are positions in projection.grid_indices (r,R) ordering, not Fock
+    indices. This is a deliberately small-system reference: a separate
+    quantum circuit/statevector calculation is performed per matrix element.
+    `method='hadamard'` runs two ancilla quadratures for each complex entry.
+    """
+    times = np.asarray(times, dtype=float)
+    if (times.ndim != 1 or len(times) < 1 or
+        not np.isfinite(times).all() or np.any(times < 0)):
+        raise ValueError("times must be nonempty finite nonnegative values")
+    if method not in ("direct", "hadamard"):
+        raise ValueError("method must be direct or hadamard")
+    n = projection.C.shape[1]
+    output = np.empty((len(times), n, n), dtype=complex)
+    rng = np.random.default_rng(seed)
+    for ti, t in enumerate(times):
+        for i in range(n):
+            for j in range(n):
+                if method == "direct":
+                    output[ti, i, j] = sinc_direct_statevector_matrix_element(
+                        cfg, fit, projection, i, j, float(t), nsteps=nsteps,
+                    )
+                else:
+                    local_seed = int(rng.integers(0, 2**32-1))
+                    output[ti, i, j] = sinc_hadamard_matrix_element(
+                        cfg, fit, projection, i, j, float(t),
+                        nsteps=nsteps, shots=shots, seed=local_seed,
+                    )
+    return output
