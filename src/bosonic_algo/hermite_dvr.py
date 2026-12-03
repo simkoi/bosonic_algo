@@ -259,6 +259,82 @@ class HermiteDVRHamiltonian:
     def _matvec(self, vector):
         return self._matmat(np.asarray(vector).reshape(self.dimension,1))[:,0]
 
+    def as_fock_operator(self):
+        """Return U H_DVR U^dagger as a matrix-free Fock-space operator.
+
+        This is EXACTLY the *same numerical Hamiltonian* as self.operator,
+        expressed in the oscillator basis. It does not construct the separately
+        Gauss-Hermite-integrated finite-Fock potential matrix. The tensor
+        rotations avoid allocating a dimension-by-dimension Kronecker U.
+        """
+        Ur = self.basis.r.U
+        UR = self.basis.R.U
+        Nr, NR, dimension = self.Nr, self.NR, self.dimension
+
+        def matmat(columns):
+            columns = np.asarray(columns, dtype=complex)
+            if columns.ndim != 2 or columns.shape[0] != dimension:
+                raise ValueError("Fock columns must have shape (Nr*NR,n_columns)")
+            ncols = columns.shape[1]
+            fock = columns.reshape(Nr, NR, ncols)
+            dvr = np.einsum("ai,abk,bj->ijk", Ur, fock, UR, optimize=True)
+            evolved_dvr = self._matmat(dvr.reshape(dimension, ncols))
+            evolved_dvr = evolved_dvr.reshape(Nr, NR, ncols)
+            result = np.einsum(
+                "ai,ijk,bj->abk", Ur, evolved_dvr, UR, optimize=True
+            )
+            return result.reshape(dimension, ncols)
+
+        def matvec(column):
+            return matmat(np.asarray(column).reshape(dimension, 1))[:, 0]
+
+        return LinearOperator(
+            (dimension, dimension), dtype=np.complex128,
+            matvec=matvec, rmatvec=matvec,
+            matmat=matmat, rmatmat=matmat,
+        )
+
+    def propagate_fock_columns(self, times, sources, targets=None):
+        """Propagate Fock columns under the *same* Hermite-DVR Hamiltonian.
+
+        Compare against propagate_columns() after applying the exact
+        Hermite-DVR/Fock unitary. Any difference is numerical roundoff or
+        exponential-solver tolerance, NOT a physical basis approximation.
+        """
+        times = np.asarray(times, dtype=float)
+        if (times.ndim != 1 or not len(times) or
+            not np.isfinite(times).all() or times[0] < 0 or
+            np.any(np.diff(times) <= 0)):
+            raise ValueError("times must be finite, nonnegative, strictly increasing")
+        sources = np.asarray(sources, dtype=complex)
+        if sources.ndim == 1:
+            sources = sources[:, None]
+        if sources.ndim != 2 or sources.shape[0] != self.dimension:
+            raise ValueError("Fock sources must match Hermite DVR dimension")
+        if targets is not None:
+            targets = np.asarray(targets, dtype=complex)
+            if targets.ndim == 1:
+                targets = targets[:, None]
+            if targets.ndim != 2 or targets.shape[0] != self.dimension:
+                raise ValueError("Fock targets must match Hermite DVR dimension")
+        op = self.as_fock_operator()
+        state = sources.copy()
+        records = []
+        previous = 0.
+        for t in times:
+            dt = float(t - previous)
+            if dt:
+                factor = -1j * dt / self.hbar
+                state = expm_multiply(
+                    factor * op, state, traceA=factor * self.trace,
+                )
+            records.append(
+                state.copy() if targets is None
+                else targets.conj().T @ state
+            )
+            previous = float(t)
+        return np.stack(records)
+
     def dense(self, *, max_dimension=256):
         """Dense quadrature DVR Hamiltonian, only for small system validation."""
         if self.dimension > max_dimension:
@@ -338,14 +414,17 @@ def dvr_kernel_from_coordinate(kernel, weights):
 
 
 def compare_hermite_dvr(cfg, times, *, grid_indices=None, fit=None,
-                        include_fock=True):
+                        include_fock=True, verify_basis_transform=False):
     """Calculate TWO DVR-indexed short-time kernels for selected Hermite nodes.
 
     `kernel_hermite_quadrature` uses diagonal V evaluated at Hermite nodes.
-    `kernel_fock_transformed` uses the original Fock-projected Hamiltonian
-    and is the direct classical reference for TGIFS Fock dynamics. Their
-    difference measures the potential quadrature/discretization mismatch.
-    At t=0 both equal identity, with NO Fock projection loss.
+    `kernel_fock_transformed` uses the separately Gauss-Hermite-integrated
+    Fock-projected potential and is the direct classical TGIFS reference.
+    Their difference measures potential *representation* mismatch.
+    With verify_basis_transform=True, a second Fock propagation uses
+    exactly the same H_DVR (rotated by the unitary U), so its kernel
+    agrees with `kernel_hermite_quadrature` to solver tolerance.
+    At t=0 all kernels equal identity, with NO Fock projection loss.
     """
     basis = HermiteDVRBasis.from_config(cfg)
     selected = basis.select(grid_indices)
@@ -368,6 +447,16 @@ def compare_hermite_dvr(cfg, times, *, grid_indices=None, fit=None,
     result["kernel_hermite_coordinate"] = coordinate_kernel_from_dvr(
         result["kernel_hermite_quadrature"], selected.quadrature_weights,
     )
+    if verify_basis_transform:
+        result["kernel_same_hamiltonian_in_fock"] = (
+            h_dvr.propagate_fock_columns(
+                times, selected.C, targets=selected.C,
+            )
+        )
+        result["basis_transform_error"] = (
+            result["kernel_same_hamiltonian_in_fock"]
+            - result["kernel_hermite_quadrature"]
+        )
     if include_fock:
         h_fock = FiniteFockHamiltonian(cfg,fit=fit)
         result["kernel_fock_transformed"] = h_fock.propagate_columns(
@@ -377,3 +466,85 @@ def compare_hermite_dvr(cfg, times, *, grid_indices=None, fit=None,
             result["kernel_fock_transformed"], selected.quadrature_weights,
         )
     return result
+
+
+
+def compare_hermite_potential_errors(cfg, times, *, fit,
+                                     grid_indices=None, include_fock=True,
+                                     verify_basis_transform=True):
+    """Separate Fourier-fit, potential-projection, and basis-change errors.
+
+    Two potential choices: exact Shin--Metiu and fitted Fourier potential.
+    Two Hamiltonian conventions: Hermite quadrature DVR (diagonal V on nodes)
+    and separately Gauss-Hermite-integrated Fock-projected H.
+
+    The basis-equivalence control is deliberately distinct from the
+    Fock-projected reference: it propagates with U H_DVR U^dagger, so pure
+    change-of-basis error must be approximately zero. For selected DVR
+    submatrices, all error metrics refer only to those selected elements.
+
+    Full dense propagators are NOT constructed, but exact Fock potential
+    projection can still consume substantial memory for large cutoffs.
+    """
+    if fit is None:
+        raise ValueError("A saved FourierFit is required to compare fit error")
+    if fit.metadata.get("model") not in (None, cfg["model"]):
+        raise ValueError("Fourier fit model parameters differ from dynamics model")
+
+    exact = compare_hermite_dvr(
+        cfg, times, grid_indices=grid_indices, fit=None,
+        include_fock=include_fock, verify_basis_transform=verify_basis_transform,
+    )
+    fitted = compare_hermite_dvr(
+        cfg, times, grid_indices=grid_indices, fit=fit,
+        include_fock=include_fock, verify_basis_transform=verify_basis_transform,
+    )
+    k_exact = exact["kernel_hermite_quadrature"]
+    k_fit = fitted["kernel_hermite_quadrature"]
+    out = {
+        "times": exact["times"],
+        "grid_indices": exact["grid_indices"],
+        "grid_pairs": exact["grid_pairs"],
+        "centers": exact["centers"],
+        "r_grid": exact["r_grid"],
+        "R_grid": exact["R_grid"],
+        "quadrature_weights": exact["quadrature_weights"],
+        "overlap": exact["overlap"],
+        "selection": exact["selection"],
+        "kernel_dvr_exact": k_exact,
+        "kernel_dvr_fitted": k_fit,
+        "error_fit_dvr": k_fit - k_exact,
+        "max_abs_fit_error_dvr": np.max(abs(k_fit - k_exact), axis=(1,2)),
+    }
+    if verify_basis_transform:
+        out["kernel_dvr_exact_in_fock"] = exact["kernel_same_hamiltonian_in_fock"]
+        out["kernel_dvr_fitted_in_fock"] = fitted["kernel_same_hamiltonian_in_fock"]
+        out["error_basis_exact"] = exact["basis_transform_error"]
+        out["error_basis_fitted"] = fitted["basis_transform_error"]
+        out["max_abs_basis_error_exact"] = np.max(
+            abs(out["error_basis_exact"]), axis=(1,2)
+        )
+        out["max_abs_basis_error_fitted"] = np.max(
+            abs(out["error_basis_fitted"]), axis=(1,2)
+        )
+    if include_fock:
+        f_exact = exact["kernel_fock_transformed"]
+        f_fit = fitted["kernel_fock_transformed"]
+        out["kernel_fock_exact"] = f_exact
+        out["kernel_fock_fitted"] = f_fit
+        out["error_fit_fock"] = f_fit - f_exact
+        out["max_abs_fit_error_fock"] = np.max(
+            abs(out["error_fit_fock"]), axis=(1,2)
+        )
+        # This discrepancy is NOT due to changing basis: the Fock-projected
+        # potential and the coordinate-diagonal DVR potential are different
+        # finite-dimensional Hamiltonian approximations.
+        out["error_potential_representation_exact"] = f_exact - k_exact
+        out["error_potential_representation_fitted"] = f_fit - k_fit
+        out["max_abs_potential_representation_exact"] = np.max(
+            abs(out["error_potential_representation_exact"]), axis=(1,2)
+        )
+        out["max_abs_potential_representation_fitted"] = np.max(
+            abs(out["error_potential_representation_fitted"]), axis=(1,2)
+        )
+    return out
