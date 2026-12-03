@@ -26,6 +26,10 @@ Start with the three small notebooks in order:
    there. No Fourier fitting occurs in this notebook.
 3. `notebooks/03_results_analysis.ipynb` — search metadata and load recorded
    observables and snapshots **without propagating anything**.
+4. `notebooks/04_dvr_matrix_elements.ipynb` — independent sinc/Hermite DVR
+   short-time propagator calculations, finite-Fock comparisons, and optional
+   two-ancilla TGIFS/Hadamard tests. Start with the **Hermite DVR** section;
+   quantum tests are off by default. See `docs/dvr_matrix_elements.md`.
 
 Run notebooks from the repository root or the `notebooks/` directory. Each
 notebook automatically finds `src/bosonic_algo` and adds the local checkout to
