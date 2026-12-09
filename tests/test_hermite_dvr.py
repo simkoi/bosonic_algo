@@ -188,3 +188,48 @@ def test_coordinate_vs_orthonormal_dvr_kernel(hermite_cfg):
         coordinate_kernel_from_dvr(k, [1, 2])
     with pytest.raises(ValueError):
         coordinate_kernel_from_dvr(k, [-1, 1, 1])
+
+
+def test_same_hamiltonian_basis_rotation_is_exact(hermite_cfg):
+    from bosonic_algo.hermite_dvr import HermiteDVRHamiltonian, HermiteDVRBasis
+    h = HermiteDVRHamiltonian(hermite_cfg)
+    U = HermiteDVRBasis.from_config(hermite_cfg).full_transform()
+    H_dvr = h.dense()
+    H_fock = h.as_fock_operator() @ np.eye(h.dimension)
+    assert np.allclose(H_fock, U @ H_dvr @ U.conj().T, atol=2e-11)
+    sel = [0, 2, 7]
+    result = compare_hermite_dvr(
+        hermite_cfg, [0., .04], grid_indices=sel,
+        include_fock=False, verify_basis_transform=True,
+    )
+    assert np.max(np.abs(result["basis_transform_error"])) < 2e-9
+
+
+def test_error_budget_separates_fit_and_representation(hermite_cfg):
+    from bosonic_algo.hermite_dvr import compare_hermite_potential_errors
+    fit = FourierFit(
+        np.array([[1, 0]], dtype=int),
+        np.array([[.1, 0.]], dtype=float),
+        np.array([.05]), np.array([.02]), .35,
+        {"model": MODEL_DEFAULTS},
+    )
+    data = compare_hermite_potential_errors(
+        hermite_cfg, [0., .03, .1], fit=fit, grid_indices=[0, 2, 7]
+    )
+    assert np.allclose(data["kernel_dvr_exact"][0], np.eye(3))
+    assert np.allclose(data["kernel_dvr_fitted"][0], np.eye(3))
+    assert np.max(abs(data["error_basis_exact"])) < 2e-9
+    assert np.max(abs(data["error_basis_fitted"])) < 2e-9
+    assert np.allclose(data["error_fit_dvr"],
+        data["kernel_dvr_fitted"]-data["kernel_dvr_exact"])
+    assert np.allclose(data["error_fit_fock"],
+        data["kernel_fock_fitted"]-data["kernel_fock_exact"])
+    assert np.max(abs(data["error_fit_dvr"][1:])) > 1e-10
+
+
+def test_error_budget_requires_fit(hermite_cfg):
+    from bosonic_algo.hermite_dvr import compare_hermite_potential_errors
+    with pytest.raises(ValueError, match="FourierFit"):
+        compare_hermite_potential_errors(
+            hermite_cfg, [0., .02], fit=None, grid_indices=[1],
+        )

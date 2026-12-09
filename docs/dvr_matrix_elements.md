@@ -73,6 +73,49 @@ arbitrary selected subblocks as if complete. Path-integral code written
 specifically for *uniform sinc* nodes must change its DVR quadrature and
 kinetic representation to use nonuniform Hermite nodes.
 
+## Hermite error decomposition: fitted potential vs basis transformation
+
+Use `compare_hermite_potential_errors` to compare exact and fitted
+Shin--Metiu potential calculations in **both** Hermite quadrature DVR and
+Fock-projected Hamiltonian representations, always using the same DVR
+grid-point labels:
+
+```python
+from bosonic_algo.hermite_dvr import compare_hermite_potential_errors
+
+budget = compare_hermite_potential_errors(
+    cfg, times, fit=fit, grid_indices=indices,
+    verify_basis_transform=True, include_fock=True,
+)
+K_dvr_exact = budget["kernel_dvr_exact"]
+K_dvr_fit = budget["kernel_dvr_fitted"]
+K_fock_exact = budget["kernel_fock_exact"]
+K_fock_fit = budget["kernel_fock_fitted"]
+
+fit_error = budget["error_fit_dvr"]
+pure_basis_error = budget["error_basis_fitted"]
+potential_representation_error = budget["error_potential_representation_fitted"]
+```
+
+- The **fit error** compares exact versus Fourier-fitted potentials within
+  the *same* Hamiltonian representation. Separate error arrays are returned
+  for quadrature DVR and projected Fock.
+- **Pure basis error** compares a DVR Hamiltonian against the **identical
+  Hamiltonian transformed into Fock space**. It is near zero to numerical
+  tolerance; it does not test the potential approximation.
+- **Potential representation error** compares the DVR's diagonal potential
+  at the Hermite nodes to the separate Gauss--Hermite-integrated Fock
+  potential. It can be nonzero despite the exact unitary DVR/Fock change
+  of basis. Do not mislabel this as a basis transformation error.
+- TGIFS/Strang and quantum-controlled-gate errors are further distinct
+  and must be evaluated against the Fock-projected reference.
+
+The Hermite section of notebook 04 now plots these kernels. Its optional
+quantum cell imports `hermite_direct_statevector_matrix_element` directly,
+so it does not depend on an earlier import cell having run.
+
+---
+
 ### Quantum Hermite matrix elements
 
 The existing two-ancilla TGIFS implementation can reuse Hermite-DVR
