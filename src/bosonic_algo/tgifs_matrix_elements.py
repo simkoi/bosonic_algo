@@ -271,72 +271,191 @@ def overlap_circuit(cfg, fit, bra_center, ket_center, time, *, sigma_r,
     return w, count
 
 
-def hadamard_circuit(cfg, fit, bra_center, ket_center, time, *, sigma_r,
-                     sigma_R, nsteps=None, quadrature="real"):
-    """Two-ancilla Hadamard test on <0|P_i^dag U P_j|0>.
 
-    The test qubit is separate from the TGIFS ancilla. For 'imag', an Sdg
-    before the final H rotates the Y expectation into the Z basis.
-    Returns an unmeasured circuit; sampling measures the last (test) qubit.
+
+def _controlled_overlap_gate(w, *, strategy="auto", max_dense_qubits=6):
+    """Control a TGIFS overlap circuit, with an exact *small-system* fallback.
+
+    Some Bosonic-Qiskit gates, and nested circuit.to_instruction() objects,
+    can be evolved by Statevector but cannot be converted with to_gate().
+    For small systems we explicitly evaluate W on every computational-basis
+    vector and wrap the resulting dense, unitary matrix in UnitaryGate.
+    This is still an actual controlled-gate Hadamard circuit, but is
+    exponential in the number of target qubits and not hardware-efficient.
+
+    strategy='native': fail immediately on unsupported gate conversion.
+    strategy='dense': always use the small-system matrix construction.
+    strategy='auto': try native, then dense if conversion fails.
     """
+    _, _, UnitaryGate, Statevector = _quantum()
+    if strategy not in ("auto", "native", "dense"):
+        raise ValueError("control strategy must be 'auto', 'native' or 'dense'")
+    if not isinstance(max_dense_qubits, int) or max_dense_qubits < 1:
+        raise ValueError("max_dense_qubits must be a positive integer")
+
+    native_failure = None
+    if strategy != "dense":
+        try:
+            return w.to_gate(label="P_i† U P_j").control(1), "native"
+        except Exception as exc:
+            native_failure = exc
+            if strategy == "native":
+                raise RuntimeError(
+                    "Native controlled TGIFS conversion failed: "
+                    f"{type(exc).__name__}: {exc}. "
+                    "For tiny examples, use control_strategy='dense'; "
+                    "for larger systems, use direct statevector overlaps "
+                    "until the primitive TGIFS gates have controlled decompositions."
+                ) from exc
+
+    n = w.num_qubits
+    if n > max_dense_qubits:
+        why = (f"Native control failed ({type(native_failure).__name__}: "
+               f"{native_failure}). " if native_failure is not None else "")
+        raise RuntimeError(
+            f"{why}Dense controlled-TGIFS fallback limited to "
+            f"{max_dense_qubits} target qubits, but this circuit has {n}. "
+            "A larger dense unitary scales as 4**n; use "
+            "hermite_direct_statevector_matrix_element for large systems "
+            "or implement controls at the primitive CV-gate level."
+        ) from native_failure
+
+    dim = 1 << n
+    matrix = np.empty((dim, dim), dtype=complex)
+    try:
+        for basis_index in range(dim):
+            # Evolving |basis_index> uses the same custom CV instructions
+            # as the verified *direct* statevector-overlap implementation.
+            matrix[:, basis_index] = (
+                Statevector.from_int(basis_index, dims=dim).evolve(w).data
+            )
+        mismatch = np.max(
+            np.abs(matrix.conj().T @ matrix - np.eye(dim))
+        )
+        if mismatch > 1e-7:
+            raise ValueError(
+                f"Computed TGIFS overlap operation is not unitary "
+                f"(max U†U-I={mismatch:.3g})"
+            )
+        return UnitaryGate(matrix, label="dense TGIFS overlap").control(1), "dense"
+    except Exception as exc:
+        why = (f"Native control failed ({type(native_failure).__name__}: "
+               f"{native_failure}). " if native_failure is not None else "")
+        raise RuntimeError(
+            f"{why}Dense control fallback also failed: "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
+
+
+def _hadamard_quadrature_circuit(w, controlled_gate, quadrature):
+    """Unmeasured test circuit; control register is separate from TGIFS ancilla."""
     qiskit, _, _, _ = _quantum()
     if quadrature not in ("real", "imag"):
-        raise ValueError("quadrature must be real or imag")
+        raise ValueError("quadrature must be 'real' or 'imag'")
+    test = qiskit.QuantumRegister(1, name="hadamard_test")
+    circuit = qiskit.QuantumCircuit(*w.qregs, test)
+    circuit.h(test[0])
+    circuit.append(controlled_gate, [test[0], *w.qubits])
+    if quadrature == "imag":
+        circuit.sdg(test[0])
+    circuit.h(test[0])
+    return circuit, test[0]
+
+
+def _hadamard_expectations(w, *, shots=None, seed=None,
+                           control_strategy="auto", max_dense_qubits=6):
+    """Evaluate both Hadamard quadratures, retrying dense if native fails.
+
+    Finite shots are independently *sampled from ideal statevector
+    probabilities*, not executed on a quantum device.
+    """
+    _, _, _, Statevector = _quantum()
+    if shots is not None and (
+        not isinstance(shots, (int, np.integer)) or shots < 1
+    ):
+        raise ValueError("shots must be a positive integer or None")
+    rng = np.random.default_rng(seed)
+
+    def run(gate):
+        results = []
+        for quadrature in ("real", "imag"):
+            circuit, test_bit = _hadamard_quadrature_circuit(
+                w, gate, quadrature
+            )
+            bit = circuit.find_bit(test_bit).index
+            probs = Statevector.from_instruction(circuit).probabilities([bit])
+            if shots is None:
+                results.append(float(probs[0] - probs[1]))
+            else:
+                count_zero = rng.binomial(int(shots), float(probs[0]))
+                results.append(2*count_zero / int(shots)-1)
+        return complex(*results)
+
+    gate, chosen = _controlled_overlap_gate(
+        w, strategy=control_strategy, max_dense_qubits=max_dense_qubits,
+    )
+    try:
+        return run(gate)
+    except Exception as exc:
+        # A native .control() can succeed yet fail when Statevector
+        # expands the custom instruction. Retry once using a dense gate.
+        if control_strategy != "auto" or chosen != "native":
+            raise RuntimeError(
+                f"Controlled TGIFS statevector evaluation failed "
+                f"({chosen}): {type(exc).__name__}: {exc}"
+            ) from exc
+        dense_gate, _ = _controlled_overlap_gate(
+            w, strategy="dense", max_dense_qubits=max_dense_qubits,
+        )
+        try:
+            return run(dense_gate)
+        except Exception as dense_exc:
+            raise RuntimeError(
+                "Both native and dense TGIFS controls failed. "
+                f"Native: {type(exc).__name__}: {exc}. "
+                f"Dense: {type(dense_exc).__name__}: {dense_exc}"
+            ) from dense_exc
+
+
+def hadamard_circuit(cfg, fit, bra_center, ket_center, time, *, sigma_r,
+                     sigma_R, nsteps=None, quadrature="real",
+                     control_strategy="auto", max_dense_qubits=6):
+    """Build the two-ancilla Gaussian-state Hadamard circuit.
+
+    For tiny systems where Bosonic-Qiskit instructions are not controllable,
+    the controlled operation is constructed from a dense simulated unitary.
+    This is not scalable to large Fock cutoffs.
+    """
     w, count = overlap_circuit(
         cfg, fit, bra_center, ket_center, time, sigma_r=sigma_r,
         sigma_R=sigma_R, nsteps=nsteps,
     )
-    test = qiskit.QuantumRegister(1, name="hadamard_test")
-    circuit = qiskit.QuantumCircuit(*w.qregs, test)
-    circuit.h(test[0])
-    try:
-        controlled = w.to_gate(label="P_i† U P_j").control(1)
-    except Exception as exc:
-        raise RuntimeError(
-            "This Bosonic-Qiskit version cannot control the full TGIFS "
-            "circuit. Test with a smaller cutoff or compatible gate version."
-        ) from exc
-    circuit.append(controlled, [test[0], *w.qubits])
-    if quadrature == "imag":
-        circuit.sdg(test[0])
-    circuit.h(test[0])
-    return circuit, test[0], count
-
-
+    gate, _ = _controlled_overlap_gate(
+        w, strategy=control_strategy, max_dense_qubits=max_dense_qubits,
+    )
+    circuit, control = _hadamard_quadrature_circuit(
+        w, gate, quadrature
+    )
+    return circuit, control, count
 def hadamard_matrix_element(cfg, fit, bra_center, ket_center, time, *,
-                            sigma_r, sigma_R, nsteps=None, shots=None, seed=None):
-    """Return complex Gaussian-state amplitude from two Hadamard tests.
+                            sigma_r, sigma_R, nsteps=None, shots=None, seed=None,
+                            control_strategy="auto", max_dense_qubits=6):
+    """Complex Gaussian-to-Gaussian amplitude from simulated Hadamard tests.
 
-    shots=None: exact statevector probabilities (verification).
-    shots=N: sample both quadratures with N shots each. The full Fourier
-    constant phase is restored. This is an amplitude, NOT a normalized
-    TGIFS-ancilla-postselected expectation.
+    The small-system dense-control fallback builds an actual Hadamard-test
+    circuit but has exponential classical construction cost. For large
+    systems, call direct_statevector_matrix_element instead.
     """
-    _, _, _, Statevector = _quantum()
-    estimates = []
-    rng = np.random.default_rng(seed)
-    for quadrature in ("real", "imag"):
-        circuit, test_qubit, _ = hadamard_circuit(
-            cfg, fit, bra_center, ket_center, time,
-            sigma_r=sigma_r, sigma_R=sigma_R, nsteps=nsteps,
-            quadrature=quadrature,
-        )
-        # Statevector probability qargs are integer bit positions, not Qubit objects.
-        probs = Statevector.from_instruction(circuit).probabilities(
-            [circuit.find_bit(test_qubit).index]
-        )
-        if shots is None:
-            estimate = float(probs[0] - probs[1])
-        else:
-            if int(shots) != shots or shots < 1:
-                raise ValueError("shots must be a positive integer")
-            n_zero = rng.binomial(int(shots), float(probs[0]))
-            estimate = 2*n_zero / shots - 1
-        estimates.append(estimate)
+    w, _ = overlap_circuit(
+        cfg, fit, bra_center, ket_center, time, sigma_r=sigma_r,
+        sigma_R=sigma_R, nsteps=nsteps,
+    )
+    estimate = _hadamard_expectations(
+        w, shots=shots, seed=seed, control_strategy=control_strategy,
+        max_dense_qubits=max_dense_qubits,
+    )
     phase = np.exp(-1j*float(fit.C0)*float(time)/cfg["model"]["hbar"])
-    return phase * complex(*estimates)
-
-
+    return phase*estimate
 def direct_statevector_matrix_element(cfg, fit, bra_center, ket_center, time,
                                       *, sigma_r, sigma_R, nsteps=None):
     """Reference: simulate ket circuit and overlap against bra preparation.
@@ -423,50 +542,29 @@ def sinc_direct_statevector_matrix_element(cfg, fit, projection,
 
 
 def sinc_hadamard_matrix_element(cfg, fit, projection, bra_index, ket_index,
-                                 time, *, nsteps=None, shots=None, seed=None):
-    """Hadamard estimate of original, unnormalized projected sinc-DVR element.
+                                 time, *, nsteps=None, shots=None, seed=None,
+                                 control_strategy="auto", max_dense_qubits=6):
+    """Hadamard estimate of unnormalized projected-sinc/Fock transition.
 
-    A unitary StatePreparation prepares each normalized finite-Fock
-    projected sinc-DVR function. The raw projected-sinc amplitude is
-    recovered by multiplying by the *two original column norms*.
-    The TGIFS ancilla remains in the |0> input and output branches.
+    HermiteDVRSelection uses the same interface (its columns have unit norm).
+    The TGIFS ancilla starts/ends in |0>, separate from the test control.
+    The Fourier C0 phase and any sinc projection norm factors are restored.
+
+    strategy='auto' tries native control, then a full-unitary fallback on
+    small circuits; this fallback is NOT hardware-efficient.
     """
-    qiskit, _, _, Statevector = _quantum()
     w, scale, _ = sinc_overlap_circuit(
-        cfg, fit, projection, bra_index, ket_index, time, nsteps=nsteps
+        cfg, fit, projection, bra_index, ket_index, time, nsteps=nsteps,
     )
-    test = qiskit.QuantumRegister(1, name="hadamard_test")
-    estimates = []
-    rng = np.random.default_rng(seed)
-    try:
-        gate = w.to_gate(label="sinc P_i† U P_j").control(1)
-    except Exception as exc:
-        raise RuntimeError(
-            "Installed Qiskit/Bosonic-Qiskit cannot control this TGIFS circuit; "
-            "verify operation decompositions and try a smaller cutoff."
-        ) from exc
-    for quadrature in ("real", "imag"):
-        circuit = qiskit.QuantumCircuit(*w.qregs, test)
-        circuit.h(test[0])
-        circuit.append(gate, [test[0], *w.qubits])
-        if quadrature == "imag":
-            circuit.sdg(test[0])
-        circuit.h(test[0])
-        test_index = circuit.find_bit(test[0]).index
-        probs = Statevector.from_instruction(circuit).probabilities([test_index])
-        if shots is None:
-            estimates.append(float(probs[0]-probs[1]))
-        else:
-            if int(shots) != shots or shots <= 0:
-                raise ValueError("shots must be a positive integer")
-            estimates.append(2*rng.binomial(int(shots), float(probs[0]))/shots-1)
+    estimate = _hadamard_expectations(
+        w, shots=shots, seed=seed, control_strategy=control_strategy,
+        max_dense_qubits=max_dense_qubits,
+    )
     phase = np.exp(-1j*fit.C0*float(time)/cfg["model"]["hbar"])
-    return scale * phase * complex(*estimates)
-
-
-
+    return scale*phase*estimate
 def sinc_tgifs_kernel(cfg, fit, projection, times, *, nsteps=None,
-                      method="direct", shots=None, seed=None):
+                      method="direct", shots=None, seed=None,
+                      control_strategy="auto", max_dense_qubits=6):
     """Return DVR-indexed K[t, I, J] for selected projected sinc-DVR states.
 
     I,J are positions in projection.grid_indices (r,R) ordering, not Fock
@@ -495,6 +593,8 @@ def sinc_tgifs_kernel(cfg, fit, projection, times, *, nsteps=None,
                     output[ti, i, j] = sinc_hadamard_matrix_element(
                         cfg, fit, projection, i, j, float(t),
                         nsteps=nsteps, shots=shots, seed=local_seed,
+                        control_strategy=control_strategy,
+                        max_dense_qubits=max_dense_qubits,
                     )
     return output
 
@@ -516,7 +616,8 @@ def hermite_direct_statevector_matrix_element(cfg, fit, hermite_selection,
 
 def hermite_hadamard_matrix_element(cfg, fit, hermite_selection,
                                    bra_index, ket_index, time, *,
-                                   nsteps=None, shots=None, seed=None):
+                                   nsteps=None, shots=None, seed=None,
+                                   control_strategy="auto", max_dense_qubits=6):
     """Complex Hermite-DVR matrix element from a two-ancilla Hadamard test.
 
     `shots=None` evaluates ideal statevector probabilities; finite shots
@@ -525,11 +626,14 @@ def hermite_hadamard_matrix_element(cfg, fit, hermite_selection,
     return sinc_hadamard_matrix_element(
         cfg, fit, hermite_selection, bra_index, ket_index, time,
         nsteps=nsteps, shots=shots, seed=seed,
+        control_strategy=control_strategy,
+        max_dense_qubits=max_dense_qubits,
     )
 
 
 def hermite_tgifs_kernel(cfg, fit, hermite_selection, times, *,
-                        nsteps=None, method="direct", shots=None, seed=None):
+                        nsteps=None, method="direct", shots=None, seed=None,
+                        control_strategy="auto", max_dense_qubits=6):
     """Return (time,bra_DVR,ket_DVR) TGIFS amplitudes for selected Hermite nodes.
 
     Both axes correspond to `hermite_selection.grid_indices` in (r,R) order.
@@ -538,4 +642,6 @@ def hermite_tgifs_kernel(cfg, fit, hermite_selection, times, *,
     return sinc_tgifs_kernel(
         cfg, fit, hermite_selection, times, nsteps=nsteps,
         method=method, shots=shots, seed=seed,
+        control_strategy=control_strategy,
+        max_dense_qubits=max_dense_qubits,
     )
