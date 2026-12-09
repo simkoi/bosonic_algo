@@ -73,6 +73,38 @@ arbitrary selected subblocks as if complete. Path-integral code written
 specifically for *uniform sinc* nodes must change its DVR quadrature and
 kinetic representation to use nonuniform Hermite nodes.
 
+## Hadamard-test control compatibility
+
+Some Bosonic-Qiskit custom continuous-variable instructions can evolve
+statevectors but cannot be converted using Qiskit's
+`w.to_gate(...).control(1)`. The quantum Hadamard functions now support
+`control_strategy="auto"` (default), `"native"`, or `"dense"`.
+
+With `auto`, Qiskit first attempts a native controlled circuit.
+If conversion fails, the implementation constructs the entire W unitary
+by evolving computational-basis states and controls its dense matrix,
+**only when the target circuit contains no more than
+`max_dense_qubits` (default six)**. The workaround is a genuine
+controlled-unitary Hadamard-test circuit, but it is exponentially expensive,
+not a scalable hardware decomposition.
+
+```python
+estimated = hermite_hadamard_matrix_element(
+    qcfg, fit, qsel, 0, 1, qt, nsteps=1,
+    shots=None, control_strategy="auto", max_dense_qubits=6,
+)
+```
+
+Use `control_strategy="native"` to see the original Qiskit exception.
+For larger Hilbert spaces, the safe simulation benchmark is
+`hermite_direct_statevector_matrix_element(...)`, which measures the
+same target overlap without a controlled circuit. Scalable Hadamard tests
+will require implementing controlled versions of the primitive bosonic
+operations. Finite `shots` currently sample ideal statevector probabilities
+in software, not real hardware.
+
+---
+
 ## Hermite error decomposition: fitted potential vs basis transformation
 
 Use `compare_hermite_potential_errors` to compare exact and fitted

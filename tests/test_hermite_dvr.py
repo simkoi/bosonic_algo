@@ -233,3 +233,27 @@ def test_error_budget_requires_fit(hermite_cfg):
         compare_hermite_potential_errors(
             hermite_cfg, [0., .02], fit=None, grid_indices=[1],
         )
+
+
+@pytest.mark.skipif(not _has_quantum(), reason="Requires compatible Bosonic-Qiskit")
+def test_dense_control_hadamard_matches_direct(hermite_cfg):
+    from bosonic_algo.tgifs_matrix_elements import (
+        hermite_direct_statevector_matrix_element,
+        hermite_hadamard_matrix_element,
+    )
+    cfg = dynamics_config({
+        "basis": {"Nr": 2, "NR": 2, "Nquad_r": 12, "Nquad_R": 12},
+        "cavity": {"enabled": False},
+        "tgifs": {"substeps": 1},
+    })
+    selection = HermiteDVRBasis.from_config(cfg).select([0, 1])
+    for t in (0., .04):
+        kw = {"nsteps": 1} if t else {}
+        direct = hermite_direct_statevector_matrix_element(
+            cfg, _constant_fit(), selection, 0, 1, t, **kw
+        )
+        estimate = hermite_hadamard_matrix_element(
+            cfg, _constant_fit(), selection, 0, 1, t,
+            control_strategy="dense", max_dense_qubits=3, shots=None, **kw
+        )
+        assert np.allclose(estimate, direct, atol=1e-8)
